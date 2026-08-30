@@ -34,6 +34,10 @@ public class SwiftFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthesizer
     synthesizer.delegate = self
   }
 
+  deinit {
+    synthesizer.delegate = nil
+  }
+
   public static func register(with registrar: FlutterPluginRegistrar) {
     let channel = FlutterMethodChannel(name: "flutter_tts", binaryMessenger: registrar.messenger())
     let instance = SwiftFlutterTtsPlugin(channel: channel)
@@ -43,8 +47,30 @@ public class SwiftFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthesizer
   public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     switch call.method {
     case "speak":
-      let text: String = call.arguments as! String
-      self.speak(text: text, result: result)
+      if let args = call.arguments as? [String: Any] {
+        guard let text = args["text"] as? String,
+              let token = args["utteranceToken"] as? String else {
+          result(FlutterError(
+            code: "invalid_tokenized_speak",
+            message: "Tokenized speak requires String text and utteranceToken.",
+            details: nil
+          ))
+          return
+        }
+        UtteranceTokenSupport.onMain {
+          self.speak(text: text, token: token, result: result)
+        }
+      } else if let text = call.arguments as? String {
+        UtteranceTokenSupport.onMain {
+          self.speak(text: text, token: nil, result: result)
+        }
+      } else {
+        result(FlutterError(
+          code: "invalid_speak",
+          message: "Speak requires String arguments.",
+          details: nil
+        ))
+      }
       break
     case "awaitSpeakCompletion":
       self.awaitSpeakCompletion = call.arguments as! Bool
@@ -65,7 +91,9 @@ public class SwiftFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthesizer
       self.synthesizeToFile(text: text, fileName: fileName, isFullPath: isFullPath, result: result)
       break
     case "pause":
-      self.pause(result: result)
+      UtteranceTokenSupport.onMain {
+        self.pause(result: result)
+      }
       break
     case "setLanguage":
       let language: String = call.arguments as! String
@@ -85,8 +113,10 @@ public class SwiftFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthesizer
       self.setPitch(pitch: Float(pitch), result: result)
       break
     case "stop":
-      self.stop()
-      result(1)
+      UtteranceTokenSupport.onMain {
+        self.stop()
+        result(1)
+      }
       break
     case "getLanguages":
       self.getLanguages(result: result)
@@ -136,8 +166,9 @@ public class SwiftFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthesizer
     }
   }
 
-  private func speak(text: String, result: @escaping FlutterResult) {
-    if (self.synthesizer.isPaused) {
+  private func speak(text: String, token: String?, result: @escaping FlutterResult) {
+    if self.synthesizer.isPaused &&
+       UtteranceTokenSupport.shouldContinuePausedUtterance(token: token) {
       if (self.synthesizer.continueSpeaking()) {
         if self.awaitSpeakCompletion {
           self.speakResult = result
@@ -148,7 +179,12 @@ public class SwiftFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthesizer
         result(0)
       }
     } else {
-      let utterance = AVSpeechUtterance(string: text)
+      // Token attachment happens inside makeUtterance, before the exact object
+      // is handed to AVSpeechSynthesizer.speak below.
+      let utterance = UtteranceTokenSupport.makeUtterance(
+        text: text,
+        token: token
+      )
       if self.voice != nil {
         utterance.voice = self.voice!
       } else {
@@ -431,49 +467,73 @@ public class SwiftFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthesizer
   }
 
   public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-    if shouldDeactivateAndNotifyOthers(audioSession) && self.autoStopSharedSession {
-      do {
-        try audioSession.setActive(false, options: .notifyOthersOnDeactivation)
-      } catch {
-        print(error)
+    UtteranceTokenSupport.onMain {
+      let arguments = UtteranceTokenSupport.callbackArguments(for: utterance)
+      if self.shouldDeactivateAndNotifyOthers(self.audioSession) && self.autoStopSharedSession {
+        do {
+          try self.audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+        } catch {
+          print(error)
+        }
       }
+      if self.awaitSpeakCompletion && self.speakResult != nil {
+          self.speakResult!(1)
+          self.speakResult = nil
+      }
+      if self.awaitSynthCompletion && self.synthResult != nil {
+        self.synthResult!(1)
+        self.synthResult = nil
+      }
+      self.channel.invokeMethod("speak.onComplete", arguments: arguments)
     }
-    if self.awaitSpeakCompletion && self.speakResult != nil {
-        self.speakResult!(1)
-        self.speakResult = nil
-    }
-    if self.awaitSynthCompletion && self.synthResult != nil {
-      self.synthResult!(1)
-      self.synthResult = nil
-    }
-    self.channel.invokeMethod("speak.onComplete", arguments: nil)
   }
 
   public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
-    self.channel.invokeMethod("speak.onStart", arguments: nil)
+    UtteranceTokenSupport.onMain {
+      self.channel.invokeMethod(
+        "speak.onStart",
+        arguments: UtteranceTokenSupport.callbackArguments(for: utterance)
+      )
+    }
   }
 
   public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didPause utterance: AVSpeechUtterance) {
-    self.channel.invokeMethod("speak.onPause", arguments: nil)
+    UtteranceTokenSupport.onMain {
+      self.channel.invokeMethod(
+        "speak.onPause",
+        arguments: UtteranceTokenSupport.callbackArguments(for: utterance)
+      )
+    }
   }
 
   public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didContinue utterance: AVSpeechUtterance) {
-    self.channel.invokeMethod("speak.onContinue", arguments: nil)
+    UtteranceTokenSupport.onMain {
+      self.channel.invokeMethod(
+        "speak.onContinue",
+        arguments: UtteranceTokenSupport.callbackArguments(for: utterance)
+      )
+    }
   }
 
   public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-    self.channel.invokeMethod("speak.onCancel", arguments: nil)
+    UtteranceTokenSupport.onMain {
+      self.channel.invokeMethod(
+        "speak.onCancel",
+        arguments: UtteranceTokenSupport.callbackArguments(for: utterance)
+      )
+    }
   }
 
   public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, willSpeakRangeOfSpeechString characterRange: NSRange, utterance: AVSpeechUtterance) {
-    let nsWord = utterance.speechString as NSString
-    let data: [String:String] = [
-      "text": utterance.speechString,
-      "start": String(characterRange.location),
-      "end": String(characterRange.location + characterRange.length),
-      "word": nsWord.substring(with: characterRange)
-    ]
-    self.channel.invokeMethod("speak.onProgress", arguments: data)
+    UtteranceTokenSupport.onMain {
+      self.channel.invokeMethod(
+        "speak.onProgress",
+        arguments: UtteranceTokenSupport.progressArguments(
+          for: utterance,
+          range: characterRange
+        )
+      )
+    }
   }
 
 }

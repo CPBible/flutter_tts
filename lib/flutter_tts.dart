@@ -2,11 +2,15 @@ import 'dart:async';
 import 'dart:io' show Platform;
 
 import 'package:flutter/services.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 
 typedef ErrorHandler = void Function(dynamic message);
 typedef ProgressHandler = void Function(
     String text, int start, int end, String word);
+typedef UtteranceTokenHandler = void Function(String? utteranceToken);
+typedef TokenizedProgressHandler = void Function(
+    String text, int start, int end, String word, String? utteranceToken);
 
 const String iosAudioCategoryOptionsKey = 'iosAudioCategoryOptionsKey';
 const String iosAudioCategoryKey = 'iosAudioCategoryKey';
@@ -336,6 +340,12 @@ class FlutterTts {
   VoidCallback? cancelHandler;
   ProgressHandler? progressHandler;
   ErrorHandler? errorHandler;
+  UtteranceTokenHandler? startHandlerWithToken;
+  UtteranceTokenHandler? completionHandlerWithToken;
+  UtteranceTokenHandler? pauseHandlerWithToken;
+  UtteranceTokenHandler? continueHandlerWithToken;
+  UtteranceTokenHandler? cancelHandlerWithToken;
+  TokenizedProgressHandler? progressHandlerWithToken;
 
   FlutterTts() {
     _channel.setMethodCallHandler(platformCallHandler);
@@ -351,8 +361,27 @@ class FlutterTts {
       await _channel.invokeMethod('awaitSynthCompletion', awaitCompletion);
 
   /// [Future] which invokes the platform specific method for speaking
-  Future<dynamic> speak(String text, {bool focus = false}) async {
-    if (!kIsWeb && Platform.isAndroid) {
+  /// Speaks [text], optionally associating an opaque [utteranceToken] on iOS.
+  ///
+  /// The token is returned unchanged by the token-aware iOS callbacks. It must
+  /// be a content-free identifier; a UUID-style unique value is recommended.
+  /// Empty and duplicate strings are accepted but do not provide useful
+  /// application-level uniqueness. Existing tokenless calls retain their
+  /// original platform payload and behavior. Supplying a token anywhere other
+  /// than iOS throws [UnsupportedError].
+  Future<dynamic> speak(String text,
+      {bool focus = false, String? utteranceToken}) async {
+    if (utteranceToken != null) {
+      if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS) {
+        throw UnsupportedError(
+          'utteranceToken is currently supported only on iOS.',
+        );
+      }
+      return await _channel.invokeMethod('speak', <String, dynamic>{
+        'text': text,
+        'utteranceToken': utteranceToken,
+      });
+    } else if (!kIsWeb && Platform.isAndroid) {
       return await _channel.invokeMethod('speak', <String, dynamic>{
         "text": text,
         "focus": focus,
@@ -595,6 +624,35 @@ class FlutterTts {
     errorHandler = handler;
   }
 
+  void setStartHandlerWithToken(UtteranceTokenHandler callback) {
+    startHandlerWithToken = callback;
+  }
+
+  void setCompletionHandlerWithToken(UtteranceTokenHandler callback) {
+    completionHandlerWithToken = callback;
+  }
+
+  void setContinueHandlerWithToken(UtteranceTokenHandler callback) {
+    continueHandlerWithToken = callback;
+  }
+
+  void setPauseHandlerWithToken(UtteranceTokenHandler callback) {
+    pauseHandlerWithToken = callback;
+  }
+
+  void setCancelHandlerWithToken(UtteranceTokenHandler callback) {
+    cancelHandlerWithToken = callback;
+  }
+
+  void setProgressHandlerWithToken(TokenizedProgressHandler callback) {
+    progressHandlerWithToken = callback;
+  }
+
+  String? _utteranceToken(dynamic arguments) {
+    if (arguments is Map) return arguments['utteranceToken'] as String?;
+    return null;
+  }
+
   /// Platform listeners
   Future<dynamic> platformCallHandler(MethodCall call) async {
     switch (call.method) {
@@ -602,6 +660,7 @@ class FlutterTts {
         if (startHandler != null) {
           startHandler!();
         }
+        startHandlerWithToken?.call(_utteranceToken(call.arguments));
         break;
 
       case "synth.onStart":
@@ -613,6 +672,7 @@ class FlutterTts {
         if (completionHandler != null) {
           completionHandler!();
         }
+        completionHandlerWithToken?.call(_utteranceToken(call.arguments));
         break;
       case "synth.onComplete":
         if (completionHandler != null) {
@@ -623,16 +683,19 @@ class FlutterTts {
         if (pauseHandler != null) {
           pauseHandler!();
         }
+        pauseHandlerWithToken?.call(_utteranceToken(call.arguments));
         break;
       case "speak.onContinue":
         if (continueHandler != null) {
           continueHandler!();
         }
+        continueHandlerWithToken?.call(_utteranceToken(call.arguments));
         break;
       case "speak.onCancel":
         if (cancelHandler != null) {
           cancelHandler!();
         }
+        cancelHandlerWithToken?.call(_utteranceToken(call.arguments));
         break;
       case "speak.onError":
         if (errorHandler != null) {
@@ -647,6 +710,16 @@ class FlutterTts {
             int.parse(args['start'].toString()),
             int.parse(args['end'].toString()),
             args['word'].toString(),
+          );
+        }
+        if (progressHandlerWithToken != null) {
+          final args = call.arguments as Map<dynamic, dynamic>;
+          progressHandlerWithToken!(
+            args['text'].toString(),
+            int.parse(args['start'].toString()),
+            int.parse(args['end'].toString()),
+            args['word'].toString(),
+            _utteranceToken(args),
           );
         }
         break;

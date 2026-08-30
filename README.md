@@ -267,6 +267,41 @@ flutterTts.setContinueHandler((msg) {
 
 ```
 
+### Optional iOS utterance tokens
+
+An iOS caller that must distinguish callbacks from replaced utterances may
+attach an opaque, platform-channel-compatible token:
+
+```dart
+await flutterTts.speak(
+  'text to speak',
+  utteranceToken: 'session-7/utterance-3',
+);
+
+flutterTts.setCompletionHandlerWithToken((token) {
+  // The token identifies the exact native AVSpeechUtterance that completed.
+});
+```
+
+Token-aware handlers are available for start, progress, pause, continue,
+completion, and cancellation. Legacy handlers remain active and keep their
+existing signatures. Tokenless `speak` calls retain their original wire format
+and callback behavior. Tokens are iOS-only strings; supplying one on another
+platform throws `UnsupportedError`. Empty and duplicate strings are accepted,
+but consumers should use unique, content-free UUID-style values.
+
+The iOS plugin looks tokens up by the identity of the `AVSpeechUtterance`
+provided to each delegate callback. It does not infer identity from text,
+arrival order, or the currently active token. iOS exposes no speech-synthesis
+error delegate carrying an utterance, so the native iOS implementation cannot
+emit a reliably tokenized error event and does not advertise one.
+
+`FlutterTts` retains upstream's single-listener invariant: every Dart instance
+uses the same static `MethodChannel`, and constructing another instance replaces
+the active platform callback handler. Applications using utterance tokens must
+keep one permanent `FlutterTts` instance; a temporary instance can displace all
+legacy and token-aware handlers.
+
 ## Getting Started
 
 For help getting started with Flutter, view our online
